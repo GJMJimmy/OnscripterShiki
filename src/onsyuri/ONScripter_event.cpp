@@ -252,7 +252,13 @@ void ONScripter::flushEventSub( SDL_Event &event )
         playMIDI(midi_play_loop_flag);
     }
     else if ( event.type == ONS_CHUNK_EVENT ){ // for processing btntim2 and automode correctly
-        if ( wave_sample[event.user.code] ){
+        // A chunk-finished event can be stale: replacing a still-playing
+        // chunk (e.g. advancing to the next voiced line) halts the old
+        // chunk, which queues this event, but by the time it is handled
+        // wave_sample[] already holds the new chunk. Never free a chunk
+        // that is currently playing.
+        if ( !Mix_Playing( event.user.code ) &&
+             wave_sample[event.user.code] ){
             Mix_FreeChunk( wave_sample[event.user.code] );
             wave_sample[event.user.code] = NULL;
             if (event.user.code == MIX_LOOPBGM_CHANNEL0 && 
@@ -276,6 +282,25 @@ void ONScripter::removeEvent(int type)
     SDL_Event event;
 
     while(SDL_PeepEvents( &event, 1, SDL_GETEVENT, type, type) > 0);
+}
+
+void ONScripter::removeChunkEvent(int channel)
+{
+    // Drop queued chunk-finished events for one channel, keeping the
+    // events of other channels. Used when a chunk is replaced: the
+    // halted old chunk queues such an event, and handling it later
+    // would free the new chunk that took its place.
+    SDL_Event event;
+    SDL_Event others[64];
+    int num_others = 0;
+    while(SDL_PeepEvents( &event, 1, SDL_GETEVENT,
+                          ONS_CHUNK_EVENT, ONS_CHUNK_EVENT) > 0){
+        if ( event.user.code == channel ) continue;
+        if ( num_others < 64 ) others[num_others++] = event;
+        else flushEventSub( event );
+    }
+    for (int i=0 ; i<num_others ; i++)
+        SDL_PushEvent( &others[i] );
 }
 
 void ONScripter::removeBGMFadeEvent()
@@ -1364,7 +1389,8 @@ void ONScripter::runEventLoop()
             flushEventSub( event );
             //utils::printInfo("ONS_CHUNK_EVENT %d: %x %d %x\n", event.user.code, wave_sample[0], automode_flag, event_mode);
             if ( event.user.code != 0 ||
-                 !(event_mode & WAIT_VOICE_MODE) ) break;
+                 !(event_mode & WAIT_VOICE_MODE) ||
+                 Mix_Playing( 0 ) ) break; // stale event, new voice still playing
 
             event_mode &= ~WAIT_VOICE_MODE;
 

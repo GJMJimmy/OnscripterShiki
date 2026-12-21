@@ -184,7 +184,13 @@ int ONScripter::playWave(Mix_Chunk *chunk, int format, bool loop_flag, int chann
 {
     if (!chunk) return -1;
 
-    Mix_Pause( channel );
+    // Halt the previous chunk on this channel instead of pausing it.
+    // Halting queues a chunk-finished event via waveCallback; drop it
+    // now, otherwise it would be handled after the new chunk starts
+    // and free that new chunk, silencing it (e.g. the next voiced
+    // line when advancing before the current voice has finished).
+    Mix_HaltChannel( channel );
+    removeChunkEvent( channel );
     if      (channel == 0)               Mix_Volume( channel, voice_volume * MIX_MAX_VOLUME / 100 );
     else if (channel == MIX_BGM_CHANNEL) Mix_Volume( channel, music_volume * MIX_MAX_VOLUME / 100 );
     else                                 Mix_Volume( channel, se_volume * MIX_MAX_VOLUME / 100 );

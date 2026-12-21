@@ -571,6 +571,7 @@ private:
     void flushEventSub( SDL_Event &event );
     void flushEvent();
     void removeEvent(int type);
+    void removeChunkEvent(int channel);
     void removeBGMFadeEvent();
 public:
     void waitEventSub(int count);
