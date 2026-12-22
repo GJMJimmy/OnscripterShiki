@@ -756,6 +756,7 @@
                     {label: "离线", items: [
                         {icon: "download", label: "缓存全部资源", onclick: offline_precache},
                         {icon: "trash", label: "清除离线缓存", onclick: offline_clear},
+                        {icon: "trash", label: "清除引擎文件并刷新", onclick: offline_clear_engine},
                         {icon: "trash", label: "清空缓存并刷新", onclick: clear_site_cache},
                     ]},
                     {label: "外观", items: [
@@ -1062,6 +1063,32 @@
                     try { localStorage.removeItem("onsyuri_offline_done"); } catch(e) {}
                     show_toast("离线缓存已清除", "info");
                 }).catch(()=>{ show_toast("清除失败", "error"); });
+            }
+
+            // 只清引擎文件（页面/清单/js/wasm/SW），保留已缓存的游戏素材；
+            // 引擎更新后版本号没变时，靠这个强制重新拉取新引擎
+            async function offline_clear_engine() {
+                if(!offline_supported()) { show_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
+                show_toast("正在清除引擎文件…", "info", 60000);
+                var base = location.pathname.replace(/[^\/]*$/, "");
+                var targets = {};
+                [location.pathname, base,
+                 base + "index.html", base + "onsyuri_index.json",
+                 base + "onsyuri.js", base + "onsyuri.wasm",
+                 base + "ons_shiki_sw.js"].forEach((p)=>{ targets[p] = true; });
+                try {
+                    var names = (await caches.keys())
+                        .filter((k) => k.indexOf("ons_shiki_") == 0);
+                    for (var i = 0; i < names.length; i++) {
+                        var cache = await caches.open(names[i]);
+                        var reqs = await cache.keys();
+                        for (var j = 0; j < reqs.length; j++) {
+                            if (targets[new URL(reqs[j].url).pathname])
+                                await cache.delete(reqs[j]);
+                        }
+                    }
+                } catch(e) {}
+                location.reload();
             }
 
             function offline_precache() {
@@ -1919,6 +1946,7 @@
                     '<div class="ons-dlg-sec">离线</div>' +
                     item("ons_dlg_cache_all", "缓存全部资源") +
                     item("ons_dlg_cache_clear", "清除离线缓存") +
+                    item("ons_dlg_engine_clear", "清除引擎文件并刷新") +
                     '<div class="ons-dlg-sec">显示</div>' +
                     item("ons_dlg_full", "全屏") +
                     item("ons_dlg_stretch", "拉伸全屏") +
@@ -2021,6 +2049,10 @@
                     el("ons_dlg_cache_clear").addEventListener("click", function () {
                         close_side_settings();
                         offline_clear();
+                    });
+                    el("ons_dlg_engine_clear").addEventListener("click", function () {
+                        close_side_settings();
+                        offline_clear_engine();
                     });
                     el("ons_dlg_to_fab").addEventListener("click", function () {
                         save_theme({mode: "fab"});
