@@ -1088,6 +1088,23 @@
                         }
                     }
                 } catch(e) {}
+                // 强制绕过浏览器 HTTP 缓存重新拉取引擎并写回缓存，
+                // 否则 reload 后 SW 的普通 fetch 可能命中 HTTP 缓存里的旧引擎；
+                // 拉取失败不阻塞，照常 reload 走原有回退
+                try {
+                    var cache = await caches.open(ONS_SW_CACHE);
+                    var core = ["onsyuri_index.json", "onsyuri.js",
+                                "onsyuri.wasm", "ons_shiki_sw.js"];
+                    for (var i = 0; i < core.length; i++) {
+                        try {
+                            var resp = await fetch(base + core[i], {
+                                cache: "reload", credentials: "same-origin",
+                                headers: {"X-Ons-Precache": "1"}
+                            });
+                            if (resp.status == 200) await cache.put(base + core[i], resp);
+                        } catch(e) {}
+                    }
+                } catch(e) {}
                 location.reload();
             }
 
