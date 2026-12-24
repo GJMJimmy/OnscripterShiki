@@ -761,11 +761,29 @@
             function build_menu() {
                 var panel = document.getElementById("onsyuri_webrmenu");
                 panel.innerHTML = "";
+                var title = (window.g_onsyuri_index && g_onsyuri_index.title) || "OnscripterShiki";
+                var head = document.createElement("div");
+                head.className = "ons-head";
+                head.innerHTML = '<span class="ons-head-title"></span>' +
+                    '<span class="ons-head-ver">' + ONS_VERSION + '</span>';
+                head.firstChild.textContent = title;
+                panel.appendChild(head);
+                var quick = document.createElement("div");
+                quick.className = "ons-quick";
+                [
+                    {icon: "menu", label: "菜单", onclick: toggle_onsmenu},
+                    {icon: "skip", label: "快进", onclick: toggle_skip},
+                    {icon: "full", label: "全屏", onclick: toggle_screenfull},
+                    {icon: "stretch", label: "拉伸", onclick: toggle_stretchfull},
+                ].forEach((item)=>{
+                    var btn = document.createElement("button");
+                    btn.className = "ons-tile";
+                    btn.innerHTML = ONS_ICONS[item.icon] + "<span>" + item.label + "</span>";
+                    btn.addEventListener("click", item.onclick);
+                    quick.appendChild(btn);
+                });
+                panel.appendChild(quick);
                 var groups = [
-                    {label: "游戏", items: [
-                        {icon: "menu", label: "菜单/返回", onclick: toggle_onsmenu},
-                        {icon: "skip", label: "快进", badge: "Ctrl", onclick: toggle_skip},
-                    ]},
                     {label: "云同步", items: [
                         {icon: "sync", label: "上传 / 恢复存档", onclick: show_sync_view},
                     ]},
@@ -775,16 +793,14 @@
                     ]},
                     {label: "离线", items: [
                         {icon: "download", label: "缓存全部资源", onclick: offline_precache},
-                        {icon: "trash", label: "清除离线缓存", onclick: offline_clear},
                         {icon: "trash", label: "清除引擎文件并刷新", onclick: offline_clear_engine},
-                        {icon: "trash", label: "清空缓存并刷新", onclick: clear_site_cache},
+                        {icon: "trash", label: "清除离线缓存", danger: true, onclick: offline_clear},
+                        {icon: "trash", label: "清空缓存并刷新", danger: true, onclick: clear_site_cache},
                     ]},
                     {label: "外观", items: [
                         {icon: "droplet", label: "外观设置", onclick: show_theme_view},
                     ]},
                     {label: "系统", items: [
-                        {icon: "stretch", label: "拉伸全屏", badge: "F10", onclick: toggle_stretchfull},
-                        {icon: "full", label: "全屏", badge: "F11", onclick: toggle_screenfull},
                         {icon: "about", label: "关于", badge: "F2", onclick: toggle_webinfo},
                         {icon: "stretch", label: "切换到侧边栏菜单", onclick: switch_to_sidebar_menu},
                         {icon: "close", label: "关闭面板", badge: "F9", onclick: toggle_webmenu},
@@ -801,7 +817,7 @@
                     }
                     group.items.forEach((item)=>{
                         var btn = document.createElement("button");
-                        btn.className = "ons-item";
+                        btn.className = "ons-item" + (item.danger ? " ons-danger" : "");
                         btn.innerHTML = ONS_ICONS[item.icon] +
                             "<span>" + item.label + "</span>" +
                             (item.badge ? '<span class="ons-badge">' + item.badge + '</span>' : "");
@@ -1057,7 +1073,7 @@
             // ---- offline cache with a service worker ----
             // 版本号只有一个来源：<meta name="ons_version">，CI 发版时只改这一处
             const ONS_VERSION = ((document.querySelector('meta[name="ons_version"]') || {}).content || "dev").trim();
-            const ONS_BUILD = "20261224.4"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
+            const ONS_BUILD = "20261224.17"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
             var ONS_SW_URL = "ons_shiki_sw.js";
             // 缓存拆两份：shell（页面/引擎，随构建号换）+ assets（素材，与版本无关）；
             // 旧版单缓存只读兼容，已缓存素材不用重下
@@ -1068,6 +1084,45 @@
                                   "onsyuri.wasm", "ons_shiki_sw.js"];
             var g_offline_running = false;
             var g_offline_cancel = false;
+            var g_offline_progress = null; // {done, total, failed}
+            function offline_progress_update() {
+                var bar = document.getElementById("ons_dlg_cache_bar");
+                var txt = document.getElementById("ons_dlg_cache_progress");
+                var fill = document.getElementById("ons_dlg_cache_progress_fill");
+                if (!bar && !txt) return;
+                var pr = g_offline_progress;
+                if (!pr || !pr.total) {
+                    try {
+                        var saved = JSON.parse(localStorage.getItem("onsyuri_offline_progress") || "null");
+                        if (saved && saved.total) pr = saved;
+                    } catch(e) {}
+                }
+                if (!pr || !pr.total) {
+                    if (bar) bar.style.width = "0%";
+                    if (txt) txt.textContent = "";
+                    if (fill) { fill.textContent = ""; fill.style.clipPath = "inset(0 100% 0 0)"; }
+                    return;
+                }
+                var pct = Math.min(100, Math.round(pr.done * 100 / pr.total));
+                var state = pr.state || (pr.done >= pr.total ? "缓存完成" : "缓存中");
+                var label = state + " " + pr.done + "/" + pr.total +
+                    "（" + pct + "%）" + (pr.failed ? "，失败 " + pr.failed : "");
+                if (pct == 0) {
+                    // 清零不能走过渡动画，否则条会从 100% 倒着缩回去
+                    if (bar) bar.style.transition = "none";
+                    if (fill) fill.style.transition = "none";
+                }
+                if (bar) bar.style.width = pct + "%";
+                if (txt) txt.textContent = label;
+                if (fill) {
+                    fill.textContent = label;
+                    fill.style.clipPath = "inset(0 " + (100 - pct) + "% 0 0)";
+                }
+                if (pct == 0) {
+                    if (bar) { void bar.offsetWidth; bar.style.transition = ""; }
+                    if (fill) { void fill.offsetWidth; fill.style.transition = ""; }
+                }
+            }
 
             function offline_supported() {
                 return "serviceWorker" in navigator && "caches" in window &&
@@ -1107,17 +1162,22 @@
                     var names = (await caches.keys()).filter((k)=>k.indexOf("ons_shiki_") == 0);
                     var counts = [];
                     for (var i = 0; i < names.length; i++) {
-                        var cache = await caches.open(names[i]);
-                        var n = (await cache.keys()).length;
                         var label = names[i].indexOf("ons_shiki_shell_") == 0 ? "引擎" :
                                     names[i] == ONS_ASSETS_CACHE ? "素材" : "旧版缓存";
-                        counts.push(label + " " + n + " 个文件");
+                        // 大缓存只报存在，不枚举条数：几万条 cache.keys() 会撑爆 WebView
+                        if (label != "引擎") { counts.push(label + "已缓存"); continue; }
+                        try {
+                            var cache = await caches.open(names[i]);
+                            counts.push(label + " " + (await cache.keys()).length + " 个文件");
+                        } catch(e) { counts.push(label + "已缓存"); }
                     }
                     var est = "";
-                    if (navigator.storage && navigator.storage.estimate) {
-                        var e = await navigator.storage.estimate();
-                        if (e && e.usage) est = "，共约 " + (e.usage / 1048576).toFixed(0) + " MB";
-                    }
+                    try {
+                        if (navigator.storage && navigator.storage.estimate) {
+                            var e = await navigator.storage.estimate();
+                            if (e && e.usage) est = "，共约 " + (e.usage / 1048576).toFixed(0) + " MB";
+                        }
+                    } catch(e) {}
                     var failed = [];
                     try { failed = JSON.parse(localStorage.getItem("onsyuri_offline_failed") || "[]"); } catch(e) {}
                     return (counts.length ? counts.join("，") + est : "尚未缓存") +
@@ -1131,7 +1191,12 @@
                         .filter((k) => k.indexOf("ons_shiki_") == 0)
                         .map((k) => caches.delete(k)));
                 }).then(()=>{
-                    try { localStorage.removeItem("onsyuri_offline_done"); } catch(e) {}
+                    try {
+                        localStorage.removeItem("onsyuri_offline_done");
+                        localStorage.removeItem("onsyuri_offline_progress");
+                    } catch(e) {}
+                    g_offline_progress = null;
+                    offline_progress_update();
                     show_toast("离线缓存已清除", "info");
                 }).catch(()=>{ show_toast("清除失败", "error"); });
             }
@@ -1143,17 +1208,12 @@
                 show_toast("正在清除引擎文件…", "info", 60000);
                 var base = location.pathname.replace(/[^\/]*$/, "");
                 try {
-                    // shell 缓存整删（小，很快）；素材缓存只按精确路径删核心文件，不枚举
+                    // 只整删 shell（小，很快）。素材/旧缓存一概不动：
+                    // SW 查缓存 shell 优先，旧缓存里的旧引擎永远被新 shell 盖住；
+                    // 而动几万条的大缓存哪怕精确删一条也要几十秒（实测 29.6s）
                     var names = (await caches.keys())
                         .filter((k) => k.indexOf("ons_shiki_shell_") == 0);
                     await Promise.all(names.map((k) => caches.delete(k)));
-                    var targets = [location.pathname, base].concat(
-                        ONS_CORE_FILES.map((f) => base + f));
-                    for (var c of [ONS_ASSETS_CACHE, ONS_LEGACY_CACHE]) {
-                        var cache = await caches.open(c);
-                        for (var t of targets)
-                            await cache.delete(t, {ignoreSearch: true});
-                    }
                 } catch(e) {}
                 // 并行强制绕过 HTTP 缓存重新拉取引擎写回 shell；失败不阻塞刷新
                 try {
@@ -1172,13 +1232,20 @@
             }
 
             function offline_precache() {
+                // 侧边栏模式有粉色进度条，不再弹底部黑色小条
+                var cache_toast = (g_ui_mode == "sidebar") ? function(){} : show_toast;
+                if (!g_offline_running) {
+                    // 点击瞬间先清零进度条，别让它停在上次的 100% 再倒回去
+                    g_offline_progress = {done: 0, total: 1, failed: 0, state: "检验中"};
+                    offline_progress_update();
+                }
                 if(g_offline_running) {
                     g_offline_cancel = true;
-                    show_toast("正在取消离线缓存…", "info");
+                    cache_toast("正在取消离线缓存…", "info");
                     return;
                 }
-                if(!offline_supported()) { show_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
-                if(!g_onsyuri_index || !g_onsyuri_index.files) { show_toast("游戏资源清单尚未加载", "warning"); return; }
+                if(!offline_supported()) { cache_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
+                if(!g_onsyuri_index || !g_onsyuri_index.files) { cache_toast("游戏资源清单尚未加载", "warning"); return; }
                 // critical files first: page, engine, scripts, ui art, then bulk data;
                 // a partial cache still boots the game offline.
                 // 游戏资源可能放在子目录（index 里带 url 字段），一律按 url 取
@@ -1196,7 +1263,9 @@
                     .concat(rest.map(urlOf));
                 g_offline_running = true;
                 g_offline_cancel = false;
-                show_toast("离线缓存 0/" + list.length + " …（再点一次取消）", "info", 3600000);
+                g_offline_progress = {done: 0, total: list.length, failed: 0};
+                offline_progress_update();
+                cache_toast("离线缓存 0/" + list.length + " …（再点一次取消）", "info", 3600000);
                 var toast = document.getElementById("onsyuri_toast");
                 var done = 0, failed = 0, next = 0, failed_list = [];
                 Promise.all([caches.open(ONS_SHELL_CACHE), caches.open(ONS_ASSETS_CACHE)])
@@ -1211,8 +1280,11 @@
                                 var hit = await caches.match(p);
                                 if (hit) {
                                     done++;
-                                    if(done % 20 == 0 || done == list.length)
-                                        toast.textContent = "离线缓存 " + done + "/" + list.length + (failed ? "（失败 " + failed + "）" : "") + " …";
+                                    if(done % 20 == 0 || done == list.length) {
+                                        if (toast) toast.textContent = "离线缓存 " + done + "/" + list.length + (failed ? "（失败 " + failed + "）" : "") + " …";
+                                        g_offline_progress = {done: done, total: list.length, failed: failed};
+                                        offline_progress_update();
+                                    }
                                     continue;
                                 }
                                 // X-Ons-Precache 告诉 Service Worker 不要再缓存一次，
@@ -1226,9 +1298,12 @@
                             }
                             catch(e) { failed++; failed_list.push(p); }
                             done++;
-                            if(done % 20 == 0 || done == list.length)
-                                toast.textContent = "离线缓存 " + done + "/" + list.length +
+                            if(done % 20 == 0 || done == list.length) {
+                                if (toast) toast.textContent = "离线缓存 " + done + "/" + list.length +
                                     (failed ? "（失败 " + failed + "）" : "") + " …";
+                                g_offline_progress = {done: done, total: list.length, failed: failed};
+                                offline_progress_update();
+                            }
                         }
                     };
                     var workers = [];
@@ -1236,21 +1311,36 @@
                     return Promise.all(workers);
                 }).then(()=>{
                     g_offline_running = false;
+                    g_offline_progress = {done: done, total: list.length, failed: failed,
+                        state: g_offline_cancel ? "已取消" :
+                               (done >= list.length ? "缓存完成" : "缓存中")};
+                    try {
+                        if (!g_offline_cancel && done >= list.length && !failed)
+                            localStorage.setItem("onsyuri_offline_progress",
+                                JSON.stringify(g_offline_progress));
+                        else if (g_offline_cancel)
+                            localStorage.removeItem("onsyuri_offline_progress");
+                    } catch(e) {}
+                    offline_progress_update();
+                    var btn = document.getElementById("ons_dlg_cache_all");
+                    if (btn) btn.firstChild.textContent =
+                        (!g_offline_cancel && done >= list.length && !failed)
+                        ? "检验资源完整性" : "缓存全部资源";
                     try {
                         localStorage.setItem("onsyuri_offline_failed",
                             JSON.stringify(failed_list.slice(0, 500)));
                     } catch(e) {}
                     if(g_offline_cancel) {
-                        show_toast("离线缓存已取消（已缓存 " + done + "/" + list.length + "）", "warning");
+                        cache_toast("离线缓存已取消（已缓存 " + done + "/" + list.length + "）", "warning");
                         return;
                     }
-                    if(failed && done == failed) { show_toast("离线缓存失败，请检查网络", "error"); return; }
+                    if(failed && done == failed) { cache_toast("离线缓存失败，请检查网络", "error"); return; }
                     try { localStorage.setItem("onsyuri_offline_done", String(Date.now())); } catch(e) {}
-                    show_toast(failed ? "离线缓存完成（" + failed + " 个文件失败）" : "离线缓存完成，可离线游玩",
+                    cache_toast(failed ? "离线缓存完成（" + failed + " 个文件失败）" : "离线缓存完成，可离线游玩",
                         failed ? "warning" : "success");
                 }).catch((e)=>{
                     g_offline_running = false;
-                    show_toast("离线缓存失败: " + e.message, "error");
+                    cache_toast("离线缓存失败: " + e.message, "error");
                 });
             }
 
@@ -1430,13 +1520,20 @@
                 position: fixed;
                 top: 16px;
                 right: 16px;
-                width: 52px;
-                height: 52px;
-                border: 1px solid rgba(255, 255, 255, .22);
-                border-radius: 18px;
-                background: linear-gradient(135deg, var(--ons-accent), var(--ons-accent-deep));
-                box-shadow: 0 6px 22px var(--ons-accent-glow), inset 0 1px 0 rgba(255, 255, 255, .3);
-                color: #fff;
+                width: 50px;
+                height: 50px;
+                border: 1px solid rgba(255, 255, 255, .16);
+                border-radius: 50%;
+                background: radial-gradient(120% 120% at 30% 25%,
+                    rgba(255, 255, 255, .14), rgba(255, 255, 255, 0) 55%),
+                    rgba(16, 24, 34, .78);
+                backdrop-filter: blur(14px) saturate(1.4);
+                -webkit-backdrop-filter: blur(14px) saturate(1.4);
+                box-shadow: 0 10px 28px rgba(0, 0, 0, .45),
+                    0 0 0 1px rgba(0, 0, 0, .25),
+                    inset 0 0 0 1.5px var(--ons-accent-weak),
+                    inset 0 1px 0 rgba(255, 255, 255, .18);
+                color: #eaf1f7;
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -1450,8 +1547,17 @@
 
             #onsyuri_fab:hover {
                 opacity: 1;
-                transform: scale(1.07);
-                box-shadow: 0 8px 28px var(--ons-accent-glow-2), inset 0 1px 0 rgba(255, 255, 255, .3);
+                transform: scale(1.06);
+                box-shadow: 0 12px 32px rgba(0, 0, 0, .5),
+                    0 0 18px var(--ons-accent-glow),
+                    inset 0 0 0 1.5px var(--ons-accent),
+                    inset 0 1px 0 rgba(255, 255, 255, .2);
+            }
+            #onsyuri_fab.open {
+                color: var(--ons-accent);
+                box-shadow: 0 12px 32px rgba(0, 0, 0, .5),
+                    0 0 18px var(--ons-accent-glow),
+                    inset 0 0 0 1.5px var(--ons-accent);
             }
 
             #onsyuri_fab:active {
@@ -1459,8 +1565,8 @@
             }
 
             #onsyuri_fab svg {
-                width: 24px;
-                height: 24px;
+                width: 22px;
+                height: 22px;
                 pointer-events: none;
             }
 
@@ -1470,16 +1576,22 @@
 
             #onsyuri_webrmenu {
                 position: fixed;
-                min-width: 216px;
-                max-height: min(540px, calc(100vh - 32px));
+                width: 272px;
+                max-width: calc(100vw - 24px);
+                max-height: min(560px, calc(100vh - 32px));
                 overflow-y: auto;
-                padding: 6px;
-                border-radius: 16px;
-                background: var(--ons-panel);
-                backdrop-filter: blur(18px) saturate(1.4);
-                -webkit-backdrop-filter: blur(18px) saturate(1.4);
-                border: 1px solid var(--ons-border);
-                box-shadow: 0 16px 48px rgba(0, 0, 0, .5);
+                overscroll-behavior: contain;
+                padding: 10px;
+                border-radius: 20px;
+                background: linear-gradient(165deg,
+                    rgba(255, 255, 255, .07), rgba(255, 255, 255, 0) 42%),
+                    var(--ons-panel);
+                backdrop-filter: blur(22px) saturate(1.5);
+                -webkit-backdrop-filter: blur(22px) saturate(1.5);
+                border: 1px solid rgba(255, 255, 255, .12);
+                box-shadow: 0 24px 64px rgba(0, 0, 0, .55),
+                    inset 0 1px 0 rgba(255, 255, 255, .1);
+                scrollbar-width: none;
                 color: var(--ons-text);
                 font-family: var(--ons-font);
                 z-index: 1000;
@@ -1487,32 +1599,81 @@
                 animation: ons-pop .16s cubic-bezier(.2, .9, .35, 1.18);
             }
 
+            #onsyuri_webrmenu::-webkit-scrollbar { display: none; }
+
             @keyframes ons-pop {
-                from { opacity: 0; transform: scale(.88) translateY(-6px); }
+                from { opacity: 0; transform: scale(.94) translateY(-4px); }
                 to { opacity: 1; transform: scale(1) translateY(0); }
             }
 
+            .ons-head {
+                display: flex;
+                align-items: baseline;
+                gap: 8px;
+                padding: 4px 8px 10px;
+            }
+            .ons-head-title {
+                font-size: 15px;
+                font-weight: 650;
+                letter-spacing: .02em;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .ons-head-ver {
+                margin-left: auto;
+                flex: none;
+                font-size: 10.5px;
+                color: var(--ons-muted);
+            }
+            .ons-quick {
+                display: grid;
+                grid-template-columns: repeat(4, 1fr);
+                gap: 6px;
+                padding-bottom: 6px;
+            }
+            .ons-tile {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 5px;
+                padding: 10px 2px 8px;
+                border: 1px solid rgba(255, 255, 255, .07);
+                border-radius: 14px;
+                background: rgba(255, 255, 255, .05);
+                color: var(--ons-text);
+                font: inherit;
+                font-size: 11px;
+                cursor: pointer;
+                transition: background .12s ease, transform .12s ease;
+            }
+            .ons-tile:hover { background: var(--ons-accent-weak); }
+            .ons-tile:active { transform: scale(.95); }
+            .ons-tile svg { width: 20px; height: 20px; color: var(--ons-accent); }
+
             .ons-group + .ons-group {
-                border-top: 1px solid rgba(255, 255, 255, .07);
-                margin-top: 4px;
-                padding-top: 4px;
+                border-top: 1px solid rgba(255, 255, 255, .06);
+                margin-top: 6px;
+                padding-top: 2px;
             }
 
             .ons-label {
-                padding: 6px 10px 3px;
+                padding: 8px 10px 4px;
                 font-size: 10px;
-                letter-spacing: .14em;
-                color: var(--ons-muted);
+                font-weight: 600;
+                letter-spacing: .18em;
+                color: rgba(234, 241, 247, .42);
             }
 
             .ons-item {
                 display: flex;
                 align-items: center;
-                gap: 10px;
+                gap: 11px;
                 width: 100%;
-                padding: 8px 10px;
+                box-sizing: border-box;
+                padding: 7px 10px;
                 border: 0;
-                border-radius: 10px;
+                border-radius: 12px;
                 background: transparent;
                 color: var(--ons-text);
                 font: inherit;
@@ -1522,28 +1683,33 @@
                 transition: background .12s ease, transform .12s ease;
             }
 
-            .ons-item:hover {
-                background: var(--ons-accent-weak);
-                transform: translateX(2px);
-            }
+            .ons-item:hover { background: rgba(255, 255, 255, .07); }
 
-            .ons-item:active { transform: translateX(2px) scale(.98); }
+            .ons-item:active { background: var(--ons-accent-weak); transform: scale(.985); }
 
             .ons-item svg {
-                width: 18px;
-                height: 18px;
+                width: 17px;
+                height: 17px;
                 flex: none;
-                opacity: .92;
+                padding: 6px;
+                border-radius: 9px;
+                background: rgba(255, 255, 255, .06);
+                color: var(--ons-accent);
+            }
+            .ons-item.ons-danger { color: rgba(255, 138, 138, .92); }
+            .ons-item.ons-danger svg {
+                color: rgba(255, 138, 138, .9);
+                background: rgba(255, 100, 100, .08);
             }
 
             .ons-item .ons-badge {
                 margin-left: auto;
-                padding: 2px 7px;
-                border-radius: 6px;
-                background: rgba(255, 255, 255, .08);
-                border: 1px solid rgba(255, 255, 255, .09);
-                font-size: 10.5px;
-                color: var(--ons-muted);
+                padding: 1px 6px;
+                border-radius: 5px;
+                background: rgba(255, 255, 255, .05);
+                font-size: 10px;
+                letter-spacing: .04em;
+                color: rgba(234, 241, 247, .4);
             }
 
             .ons-field {
@@ -1797,6 +1963,37 @@
                 line-height: 1.55;
                 margin-top: 5px;
             }
+            .ons-dlg-progress {
+                position: relative;
+                height: 46px;
+                margin: 10px 0 4px;
+                background: rgba(255, 111, 177, .14);
+                overflow: hidden;
+            }
+            .ons-dlg-progress-bar {
+                height: 100%;
+                width: 0%;
+                background: var(--ons-dlg-accent, #ff6fb1);
+                transition: width .25s ease;
+            }
+            .ons-dlg-progress-text {
+                position: absolute;
+                inset: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 14px;
+                font-weight: 600;
+                letter-spacing: .03em;
+                color: #b03a6e;
+                pointer-events: none;
+                white-space: nowrap;
+            }
+            .ons-dlg-progress-text-fill {
+                color: #fff;
+                clip-path: inset(0 100% 0 0);
+                transition: clip-path .25s ease;
+            }
             .ons-dlg-item {
                 display: flex;
                 align-items: center;
@@ -2040,8 +2237,16 @@
                     '<div class="ons-dlg-sec">存档</div>' +
                     item("ons_dlg_sync", "云同步存档") +
                     '<div class="ons-dlg-sec">离线</div>' +
-                    '<div class="ons-dlg-row"><div class="ons-dlg-desc" id="ons_dlg_cache_status">离线状态查询中…</div></div>' +
-                    item("ons_dlg_cache_all", "缓存全部资源") +
+                    '<div class="ons-dlg-row"><div class="ons-dlg-desc" id="ons_dlg_cache_status">离线状态查询中…</div>' +
+                    '<div class="ons-dlg-progress"><div class="ons-dlg-progress-bar" id="ons_dlg_cache_bar"></div>' +
+                    '<div class="ons-dlg-progress-text" id="ons_dlg_cache_progress"></div>' +
+                    '<div class="ons-dlg-progress-text ons-dlg-progress-text-fill" id="ons_dlg_cache_progress_fill"></div></div></div>' +
+                    item("ons_dlg_cache_all",
+                        (function(){ try {
+                            var sv = JSON.parse(localStorage.getItem("onsyuri_offline_progress") || "null");
+                            return (sv && sv.total && sv.done >= sv.total && !sv.failed)
+                                ? "检验资源完整性" : "缓存全部资源";
+                        } catch(e) { return "缓存全部资源"; } })()) +
                     item("ons_dlg_cache_clear", "清除离线缓存") +
                     item("ons_dlg_engine_clear", "清除引擎文件并刷新") +
                     '<div class="ons-dlg-sec">显示</div>' +
@@ -2141,7 +2346,7 @@
                     el("ons_dlg_about").addEventListener("click", function () { open_side_settings("about"); });
                     el("ons_dlg_clear").addEventListener("click", function () { clear_site_cache(); });
                     el("ons_dlg_cache_all").addEventListener("click", function () {
-                        close_side_settings();
+                        // 不关设置，进度条就在这里看；再点一次取消
                         offline_precache();
                     });
                     el("ons_dlg_cache_clear").addEventListener("click", function () {
@@ -2186,9 +2391,12 @@
                 if (g_view === "about") offline_sw_build((b)=>{
                     var e = el("ons_dlg_swver"); if (e) e.textContent = b;
                 });
-                if (g_view === "main") offline_status_text().then((t)=>{
-                    var e = el("ons_dlg_cache_status"); if (e) e.textContent = t;
-                });
+                if (g_view === "main") {
+                    offline_progress_update();
+                    offline_status_text().then((t)=>{
+                        var e = el("ons_dlg_cache_status"); if (e) e.textContent = t;
+                    });
+                }
             }
             function close_side_settings() {
                 var d = el(DLG);

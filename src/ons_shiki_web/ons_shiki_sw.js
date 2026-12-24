@@ -6,7 +6,7 @@
 // Only HTTPS or localhost pages get a service worker.
 var ONS_PARAMS = new URL(self.location.href).searchParams;
 var ONS_VERSION = ONS_PARAMS.get("v") || "dev";
-var ONS_BUILD = "20261224.4"; // 与页面 ONS_BUILD 同步，只用于确认 SW 是否最新
+var ONS_BUILD = "20261224.17"; // 与页面 ONS_BUILD 同步，只用于确认 SW 是否最新
 var ONS_SHELL_CACHE = "ons_shiki_shell_" + ONS_BUILD;
 var ONS_ASSETS_CACHE = "ons_shiki_assets";
 var ONS_LEGACY_CACHE = "ons_shiki_" + ONS_VERSION;
@@ -58,10 +58,12 @@ self.addEventListener("fetch", (event) => {
     if (request.mode == "navigate") {
         // 有缓存先秒开（离线不干等网络超时），后台更新 shell，下次打开生效
         event.respondWith((async () => {
+            // shell 小可以 ignoreSearch；旧缓存有几万条，ignoreSearch 会逐条扫描，只能精确匹配
             var cached = await caches.match(request,
                 {cacheName: ONS_SHELL_CACHE, ignoreSearch: true})
-                || await caches.match(request,
-                {cacheName: ONS_LEGACY_CACHE, ignoreSearch: true});
+                || await caches.match(request, {cacheName: ONS_LEGACY_CACHE})
+                || await caches.match(new URL("index.html", request.url).href,
+                    {cacheName: ONS_LEGACY_CACHE});
             var network = fetch(request, {cache: "no-cache"}).then(async (fresh) => {
                 if (fresh.status == 200) {
                     var cache = await caches.open(ONS_SHELL_CACHE);
