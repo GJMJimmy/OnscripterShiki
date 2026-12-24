@@ -528,14 +528,17 @@
                 // 键盘隔离：输入控件中的按键不冒泡到 window。
                 // SDL 的 window 级 keydown 会无条件 preventDefault（游戏未开启
                 // SDL 文本输入），否则桌面端在输入框里打不出字
-                var panel = document.getElementById("onsyuri_webrmenu");
-                ["keydown", "keyup", "keypress"].forEach((type) => {
-                    panel.addEventListener(type, (event) => {
-                        var t = event.target;
-                        if (t && (t.tagName == "INPUT" || t.tagName == "TEXTAREA" ||
-                                  t.tagName == "SELECT" || t.isContentEditable))
-                            event.stopPropagation();
-                    }, true);
+                ["onsyuri_webrmenu", "ons_dlg"].forEach((id) => {
+                    var panel = document.getElementById(id);
+                    if (!panel) return;
+                    ["keydown", "keyup", "keypress"].forEach((type) => {
+                        panel.addEventListener(type, (event) => {
+                            var t = event.target;
+                            if (t && (t.tagName == "INPUT" || t.tagName == "TEXTAREA" ||
+                                      t.tagName == "SELECT" || t.isContentEditable))
+                                event.stopPropagation();
+                        }, true);
+                    });
                 });
                 offline_register();
                 fab.addEventListener("pointerdown", (event)=>{
@@ -640,7 +643,10 @@
             }
 
             async function clear_site_cache() {
-                show_toast("正在清理缓存…", "info", 60000);
+                // 清除全部数据：缓存 + Service Worker + IndexedDB（含存档）+ localStorage
+                if (!confirm("将清除全部数据：离线缓存、存档、设置都会删除，且不可恢复。\n请先确认存档已云同步上传。确定继续？"))
+                    return;
+                show_toast("正在清除全部数据…", "info", 60000);
                 try {
                     var keys = await caches.keys();
                     await Promise.all(keys.map(function(k){ return caches.delete(k); }));
@@ -649,7 +655,23 @@
                     var regs = await navigator.serviceWorker.getRegistrations();
                     await Promise.all(regs.map(function(r){ return r.unregister(); }));
                 } catch(e) {}
-                try { localStorage.removeItem("onsyuri_offline_done"); } catch(e) {}
+                try {
+                    if (window.g_onsyuri_module && g_onsyuri_module.IDBFS && g_onsyuri_module.IDBFS.quit)
+                        g_onsyuri_module.IDBFS.quit();
+                } catch(e) {}
+                try {
+                    if (indexedDB.databases) {
+                        var dbs = await indexedDB.databases();
+                        await Promise.all(dbs.map(function(d) {
+                            return new Promise(function(res) {
+                                var req = indexedDB.deleteDatabase(d.name);
+                                req.onsuccess = req.onerror = req.onblocked = function(){ res(); };
+                            });
+                        }));
+                    }
+                } catch(e) {}
+                try { localStorage.clear(); } catch(e) {}
+                try { sessionStorage.clear(); } catch(e) {}
                 location.reload();
             }
 
@@ -795,7 +817,7 @@
                         {icon: "download", label: "缓存全部资源", onclick: offline_precache},
                         {icon: "trash", label: "清除引擎文件并刷新", onclick: offline_clear_engine},
                         {icon: "trash", label: "清除离线缓存", danger: true, onclick: offline_clear},
-                        {icon: "trash", label: "清空缓存并刷新", danger: true, onclick: clear_site_cache},
+                        {icon: "trash", label: "清除全部数据并刷新", danger: true, onclick: clear_site_cache},
                     ]},
                     {label: "外观", items: [
                         {icon: "droplet", label: "外观设置", onclick: show_theme_view},
@@ -1073,7 +1095,7 @@
             // ---- offline cache with a service worker ----
             // 版本号只有一个来源：<meta name="ons_version">，CI 发版时只改这一处
             const ONS_VERSION = ((document.querySelector('meta[name="ons_version"]') || {}).content || "dev").trim();
-            const ONS_BUILD = "20261224.17"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
+            const ONS_BUILD = "20261224.28"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
             var ONS_SW_URL = "ons_shiki_sw.js";
             // 缓存拆两份：shell（页面/引擎，随构建号换）+ assets（素材，与版本无关）；
             // 旧版单缓存只读兼容，已缓存素材不用重下
@@ -1164,12 +1186,9 @@
                     for (var i = 0; i < names.length; i++) {
                         var label = names[i].indexOf("ons_shiki_shell_") == 0 ? "引擎" :
                                     names[i] == ONS_ASSETS_CACHE ? "素材" : "旧版缓存";
-                        // 大缓存只报存在，不枚举条数：几万条 cache.keys() 会撑爆 WebView
-                        if (label != "引擎") { counts.push(label + "已缓存"); continue; }
-                        try {
-                            var cache = await caches.open(names[i]);
-                            counts.push(label + " " + (await cache.keys()).length + " 个文件");
-                        } catch(e) { counts.push(label + "已缓存"); }
+                        // 只报存在不报条数：大缓存枚举会撑爆 WebView，
+                        // shell 里页面入口有 / 和 /index.html 两种写法，条数会飘
+                        counts.push(label + "已缓存");
                     }
                     var est = "";
                     try {
@@ -1203,6 +1222,39 @@
 
             // 只清引擎文件（页面/清单/js/wasm/SW），保留已缓存的游戏素材；
             // 引擎更新后版本号没变时，靠这个强制重新拉取新引擎
+            async function offline_clear_legacy() {
+                // 旧版缓存与新素材缓存可能各存一份素材（占用翻倍）；
+                // 素材已完整时整删旧版缓存释放空间，存档不受影响
+                if (!offline_supported()) return;
+                var saved = null;
+                try { saved = JSON.parse(localStorage.getItem("onsyuri_offline_progress") || "null"); } catch(e) {}
+                if (!saved || !saved.total || saved.done < saved.total || saved.failed) {
+                    show_toast("请先缓存/检验完整后再清理旧版缓存", "warning");
+                    return;
+                }
+                show_toast("正在清理旧版缓存…", "info", 60000);
+                try {
+                    var names = await caches.keys();
+                    var removed = 0;
+                    for (var i = 0; i < names.length; i++) {
+                        var n = names[i];
+                        if (n.indexOf("ons_shiki_") == 0 &&
+                            n.indexOf("ons_shiki_shell_") != 0 && n != ONS_ASSETS_CACHE) {
+                            if (await caches.delete(n)) removed++;
+                        }
+                    }
+                    show_toast(removed ? "旧版缓存已清理（" + removed + " 份），占用稍后更新"
+                                       : "没有找到旧版缓存", removed ? "success" : "info");
+                } catch(e) { show_toast("清理失败: " + e.message, "error"); }
+                // storage.estimate() 删除后不会立刻变小，延迟几次刷新状态行
+                [0, 1500, 4000].forEach(function(ms) {
+                    setTimeout(function() {
+                        var st = document.getElementById("ons_dlg_cache_status");
+                        if (st) offline_status_text().then(function(t){ st.textContent = t; });
+                    }, ms);
+                });
+            }
+
             async function offline_clear_engine() {
                 if(!offline_supported()) { show_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
                 show_toast("正在清除引擎文件…", "info", 60000);
@@ -2249,12 +2301,13 @@
                         } catch(e) { return "缓存全部资源"; } })()) +
                     item("ons_dlg_cache_clear", "清除离线缓存") +
                     item("ons_dlg_engine_clear", "清除引擎文件并刷新") +
+                    item("ons_dlg_legacy_clear", "清理旧版缓存") +
                     '<div class="ons-dlg-sec">显示</div>' +
                     item("ons_dlg_full", "全屏") +
                     item("ons_dlg_stretch", "拉伸全屏") +
                     '<div class="ons-dlg-sec">其他</div>' +
                     item("ons_dlg_about", "关于") +
-                    item("ons_dlg_clear", "清空缓存并刷新") +
+                    item("ons_dlg_clear", "清除全部数据并刷新") +
                     item("ons_dlg_to_fab", "切换到悬浮球菜单") +
                     '');
             }
@@ -2356,6 +2409,9 @@
                     el("ons_dlg_engine_clear").addEventListener("click", function () {
                         close_side_settings();
                         offline_clear_engine();
+                    });
+                    el("ons_dlg_legacy_clear").addEventListener("click", function () {
+                        offline_clear_legacy();
                     });
                     el("ons_dlg_to_fab").addEventListener("click", function () {
                         save_theme({mode: "fab"});
