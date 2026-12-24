@@ -1,11 +1,22 @@
 // OnscripterShiki offline cache service worker.
-// Same-origin assets are served cache-first and filled on the fly, so the
-// game keeps working offline once its files have been fetched (menu button
-// precaches everything; playing online also accumulates the cache).
+// 缓存拆两份：
+//   shell  —— 页面/引擎/index.json/SW，随构建号更新，整删整换都很快
+//   assets —— 游戏素材，与版本无关，升引擎版本不用重新下载
+// 旧版单缓存 ons_shiki_<version> 只读兼容（已缓存的素材不用重下），新写入只进上面两份。
 // Only HTTPS or localhost pages get a service worker.
-// 版本号由页面注册时的 ?v= 传入（单一来源：页面里的 <meta name="ons_version">）
-var ONS_VERSION = new URL(self.location.href).searchParams.get("v") || "dev";
-var ONS_SW_CACHE = "ons_shiki_" + ONS_VERSION;
+var ONS_PARAMS = new URL(self.location.href).searchParams;
+var ONS_VERSION = ONS_PARAMS.get("v") || "dev";
+var ONS_BUILD = "20261224.4"; // 与页面 ONS_BUILD 同步，只用于确认 SW 是否最新
+var ONS_SHELL_CACHE = "ons_shiki_shell_" + ONS_BUILD;
+var ONS_ASSETS_CACHE = "ons_shiki_assets";
+var ONS_LEGACY_CACHE = "ons_shiki_" + ONS_VERSION;
+var ONS_CORE = {"index.html":1, "onsyuri_index.json":1, "onsyuri.js":1,
+                "onsyuri.wasm":1, "ons_shiki_sw.js":1};
+
+self.addEventListener("message", (event) => {
+    if (event.data && event.data.type == "ons_build" && event.ports && event.ports[0])
+        event.ports[0].postMessage({type: "ons_build", build: ONS_BUILD});
+});
 
 self.addEventListener("install", (event) => {
     self.skipWaiting();
@@ -13,13 +24,28 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
     event.waitUntil((async () => {
+        // 只清旧 shell；assets 和旧版单缓存（里面有素材）保留
         var names = await caches.keys();
         await Promise.all(names
-            .filter((n) => n != ONS_SW_CACHE && n.indexOf("ons_shiki_") == 0)
+            .filter((n) => n.indexOf("ons_shiki_shell_") == 0 && n != ONS_SHELL_CACHE)
             .map((n) => caches.delete(n)));
         await self.clients.claim();
     })());
 });
+
+function is_core(url) {
+    var name = url.pathname.substring(url.pathname.lastIndexOf("/") + 1);
+    return !!ONS_CORE[name];
+}
+
+async function match_any(request) {
+    // 用 cacheName 指定缓存，避免每请求 caches.open() 打开大缓存
+    var hit = await caches.match(request, {cacheName: ONS_SHELL_CACHE, ignoreSearch: true});
+    if (hit) return hit;
+    hit = await caches.match(request, {cacheName: ONS_ASSETS_CACHE});
+    if (hit) return hit;
+    return caches.match(request, {cacheName: ONS_LEGACY_CACHE});
+}
 
 self.addEventListener("fetch", (event) => {
     var request = event.request;
@@ -30,30 +56,37 @@ self.addEventListener("fetch", (event) => {
     // 页面侧预缓存（X-Ons-Precache）自己写 Cache Storage，这里不再重复缓存一遍
     if (request.headers.get("X-Ons-Precache")) return;
     if (request.mode == "navigate") {
-        // network-first so page updates still arrive, cache keeps it playable offline
+        // 有缓存先秒开（离线不干等网络超时），后台更新 shell，下次打开生效
         event.respondWith((async () => {
-            var cache = await caches.open(ONS_SW_CACHE);
-            try {
-                // revalidate: page updates arrive reliably, and offline we fall
-                // back to our Cache Storage instead of the browser HTTP cache
-                var fresh = await fetch(request, {cache: "no-cache"});
-                if (fresh.status == 200) cache.put(request, fresh.clone());
+            var cached = await caches.match(request,
+                {cacheName: ONS_SHELL_CACHE, ignoreSearch: true})
+                || await caches.match(request,
+                {cacheName: ONS_LEGACY_CACHE, ignoreSearch: true});
+            var network = fetch(request, {cache: "no-cache"}).then(async (fresh) => {
+                if (fresh.status == 200) {
+                    var cache = await caches.open(ONS_SHELL_CACHE);
+                    cache.put(request, fresh.clone());
+                }
                 return fresh;
-            } catch (e) {
-                var cached = await cache.match(request, {ignoreSearch: true});
-                if (cached) return cached;
-                throw e;
+            });
+            if (cached) {
+                event.waitUntil(network.catch(() => {}));
+                return cached;
             }
+            return network;
         })());
         return;
     }
-    // asset: cache-first, fill on miss
+    // asset: cache-first, fill on miss（核心文件进 shell，素材进 assets）
     event.respondWith((async () => {
-        var cached = await caches.match(request);
+        var cached = await match_any(request);
         if (cached) return cached;
+        // 离线且未缓存：立即失败，不等网络超时（启动时逐个探文件会叠加等待）
+        if (!self.navigator.onLine)
+            return new Response("", {status: 504, statusText: "offline cache miss"});
         var fresh = await fetch(request);
         if (fresh.status == 200) {
-            var cache = await caches.open(ONS_SW_CACHE);
+            var cache = await caches.open(is_core(url) ? ONS_SHELL_CACHE : ONS_ASSETS_CACHE);
             cache.put(request, fresh.clone());
         }
         return fresh;

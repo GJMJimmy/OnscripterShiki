@@ -93,7 +93,6 @@
             }
         </script>
         
-        <script type="text/javascript" src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
         <script type="text/javascript"> // onsyuri web function 
             function em_mkdirs(_FS, path) {
                 var tmpdir="";
@@ -135,8 +134,18 @@
                 return files;
             }
 
+            // JSZip 只在导入/导出存档时用，按需加载，避免离线时同步外部脚本卡住启动
+            var g_jszip_promise = null;
+            function ensure_jszip() {
+                if (typeof JSZip != "undefined") return Promise.resolve();
+                if (!g_jszip_promise)
+                    g_jszip_promise = load_js("https://unpkg.com/jszip@3.10.1/dist/jszip.min.js");
+                return g_jszip_promise;
+            }
+
             // zip the given fs paths, return a promise of the zip bytes
-            function em_zip_paths(_FS, paths) {
+            async function em_zip_paths(_FS, paths) {
+                await ensure_jszip();
                 var zip = new JSZip();
                 for (let i=0; i<paths.length; i++) {
                     var data = _FS.readFile(paths[i]);
@@ -153,7 +162,8 @@
                 });
             }
 
-            function em_import(_FS, data) {
+            async function em_import(_FS, data) {
+                await ensure_jszip();
                 // must resolve only after every file is written, so callers can
                 // safely persist (syncfs) or reload right after awaiting it
                 return JSZip.loadAsync(data)
@@ -186,6 +196,7 @@
                 if(urlbase[urlbase.length-1] == "/")
                     urlbase=urlbase.substring(0, urlbase.length-1);
 
+                var made_dirs = {};
                 for(i in files) {
                     var path = files[i].path;
                     var url = files[i].url;
@@ -202,7 +213,10 @@
                     }
 
                     // console.log(path, url, file_lazyload);
-                    em_mkdirs(_FS, basedir);
+                    if(!made_dirs[basedir]) {
+                        made_dirs[basedir] = true;
+                        em_mkdirs(_FS, basedir);
+                    }
                     if(file_lazyload==undefined) file_lazyload = lazyload;
                     if(file_lazyload){ // pay attension to the case sensitive!
                         var key = basedir + filename;
@@ -266,18 +280,24 @@
                         res(0);
                     }
                     else{
-                        if(fnode.loaded) res(1);
+                        if(fnode.loaded && !fnode.failed) { res(1); return; }
                         // path is the lowercased lookup key; fnode.path keeps the original case
                         var target = fnode.path || path;
                         fetch(fnode.url).then( (resp)=>{
+                            if(!resp.ok) throw new Error("fetch " + resp.status);
                             return resp.arrayBuffer();
                         }).then((data)=>{
                             em_mkdirs(_FS, target.substring(0, target.lastIndexOf("/") + 1));
                             _FS.writeFile(target, new Uint8Array(data));
+                            fnode.failed = false;
                             fnode.loaded = true;
                             res(1);
                         }).catch((err)=>{
                             console.log("## fetch_file " + target, err);
+                            // 标记失败并放行引擎的等待循环，否则离线缓存未命中会一直卡住；
+                            // failed 标记让之后联网时还能重试
+                            fnode.failed = true;
+                            fnode.loaded = true;
                             res(-1);
                         })
                     }
@@ -1037,9 +1057,17 @@
             // ---- offline cache with a service worker ----
             // 版本号只有一个来源：<meta name="ons_version">，CI 发版时只改这一处
             const ONS_VERSION = ((document.querySelector('meta[name="ons_version"]') || {}).content || "dev").trim();
+            const ONS_BUILD = "20261224.4"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
             var ONS_SW_URL = "ons_shiki_sw.js";
-            var ONS_SW_CACHE = "ons_shiki_" + ONS_VERSION;
+            // 缓存拆两份：shell（页面/引擎，随构建号换）+ assets（素材，与版本无关）；
+            // 旧版单缓存只读兼容，已缓存素材不用重下
+            var ONS_SHELL_CACHE = "ons_shiki_shell_" + ONS_BUILD;
+            var ONS_ASSETS_CACHE = "ons_shiki_assets";
+            var ONS_LEGACY_CACHE = "ons_shiki_" + ONS_VERSION;
+            var ONS_CORE_FILES = ["index.html", "onsyuri_index.json", "onsyuri.js",
+                                  "onsyuri.wasm", "ons_shiki_sw.js"];
             var g_offline_running = false;
+            var g_offline_cancel = false;
 
             function offline_supported() {
                 return "serviceWorker" in navigator && "caches" in window &&
@@ -1049,9 +1077,52 @@
 
             function offline_register() {
                 if(!offline_supported()) return;
-                navigator.serviceWorker.register(ONS_SW_URL + "?v=" + encodeURIComponent(ONS_VERSION)).catch((e)=>{
+                navigator.serviceWorker.register(
+                    ONS_SW_URL + "?v=" + encodeURIComponent(ONS_VERSION) + "&b=" + ONS_BUILD)
+                .then((reg)=>{ if(reg && reg.update) reg.update().catch(()=>{}); })
+                .catch((e)=>{
                     console.log("service worker register failed:", e);
                 });
+            }
+
+            // 问当前接管页面的 SW 它的构建号；旧版 SW 没这个应答，超时即判旧版
+            function offline_sw_build(cb) {
+                var ctrl = ("serviceWorker" in navigator) ? navigator.serviceWorker.controller : null;
+                if(!ctrl) { cb("未接管"); return; }
+                var done = false;
+                var ch = new MessageChannel();
+                var timer = setTimeout(()=>{ if(!done){ done = true; cb("旧版(无应答)"); } }, 600);
+                ch.port1.onmessage = (e)=>{
+                    if(done) return; done = true; clearTimeout(timer);
+                    cb((e.data && e.data.build) || "未知");
+                };
+                try { ctrl.postMessage({type: "ons_build"}, [ch.port2]); }
+                catch(e) { if(!done){ done = true; clearTimeout(timer); cb("未知"); } }
+            }
+
+            // 设置页离线状态：只在打开设置时统计，不拖启动
+            async function offline_status_text() {
+                if(!offline_supported()) return "当前环境不支持离线缓存";
+                try {
+                    var names = (await caches.keys()).filter((k)=>k.indexOf("ons_shiki_") == 0);
+                    var counts = [];
+                    for (var i = 0; i < names.length; i++) {
+                        var cache = await caches.open(names[i]);
+                        var n = (await cache.keys()).length;
+                        var label = names[i].indexOf("ons_shiki_shell_") == 0 ? "引擎" :
+                                    names[i] == ONS_ASSETS_CACHE ? "素材" : "旧版缓存";
+                        counts.push(label + " " + n + " 个文件");
+                    }
+                    var est = "";
+                    if (navigator.storage && navigator.storage.estimate) {
+                        var e = await navigator.storage.estimate();
+                        if (e && e.usage) est = "，共约 " + (e.usage / 1048576).toFixed(0) + " MB";
+                    }
+                    var failed = [];
+                    try { failed = JSON.parse(localStorage.getItem("onsyuri_offline_failed") || "[]"); } catch(e) {}
+                    return (counts.length ? counts.join("，") + est : "尚未缓存") +
+                           (failed.length ? "；上次 " + failed.length + " 个文件失败，再点缓存全部资源可补" : "");
+                } catch(e) { return "状态读取失败"; }
             }
 
             function offline_clear() {
@@ -1071,45 +1142,41 @@
                 if(!offline_supported()) { show_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
                 show_toast("正在清除引擎文件…", "info", 60000);
                 var base = location.pathname.replace(/[^\/]*$/, "");
-                var targets = {};
-                [location.pathname, base,
-                 base + "index.html", base + "onsyuri_index.json",
-                 base + "onsyuri.js", base + "onsyuri.wasm",
-                 base + "ons_shiki_sw.js"].forEach((p)=>{ targets[p] = true; });
                 try {
+                    // shell 缓存整删（小，很快）；素材缓存只按精确路径删核心文件，不枚举
                     var names = (await caches.keys())
-                        .filter((k) => k.indexOf("ons_shiki_") == 0);
-                    for (var i = 0; i < names.length; i++) {
-                        var cache = await caches.open(names[i]);
-                        var reqs = await cache.keys();
-                        for (var j = 0; j < reqs.length; j++) {
-                            if (targets[new URL(reqs[j].url).pathname])
-                                await cache.delete(reqs[j]);
-                        }
+                        .filter((k) => k.indexOf("ons_shiki_shell_") == 0);
+                    await Promise.all(names.map((k) => caches.delete(k)));
+                    var targets = [location.pathname, base].concat(
+                        ONS_CORE_FILES.map((f) => base + f));
+                    for (var c of [ONS_ASSETS_CACHE, ONS_LEGACY_CACHE]) {
+                        var cache = await caches.open(c);
+                        for (var t of targets)
+                            await cache.delete(t, {ignoreSearch: true});
                     }
                 } catch(e) {}
-                // 强制绕过浏览器 HTTP 缓存重新拉取引擎并写回缓存，
-                // 否则 reload 后 SW 的普通 fetch 可能命中 HTTP 缓存里的旧引擎；
-                // 拉取失败不阻塞，照常 reload 走原有回退
+                // 并行强制绕过 HTTP 缓存重新拉取引擎写回 shell；失败不阻塞刷新
                 try {
-                    var cache = await caches.open(ONS_SW_CACHE);
-                    var core = ["onsyuri_index.json", "onsyuri.js",
-                                "onsyuri.wasm", "ons_shiki_sw.js"];
-                    for (var i = 0; i < core.length; i++) {
+                    var shell = await caches.open(ONS_SHELL_CACHE);
+                    await Promise.all(ONS_CORE_FILES.map(async (f) => {
                         try {
-                            var resp = await fetch(base + core[i], {
+                            var resp = await fetch(base + f, {
                                 cache: "reload", credentials: "same-origin",
                                 headers: {"X-Ons-Precache": "1"}
                             });
-                            if (resp.status == 200) await cache.put(base + core[i], resp);
+                            if (resp.status == 200) await shell.put(base + f, resp);
                         } catch(e) {}
-                    }
+                    }));
                 } catch(e) {}
                 location.reload();
             }
 
             function offline_precache() {
-                if(g_offline_running) { show_toast("正在缓存中，请稍候…", "info"); return; }
+                if(g_offline_running) {
+                    g_offline_cancel = true;
+                    show_toast("正在取消离线缓存…", "info");
+                    return;
+                }
                 if(!offline_supported()) { show_toast("当前环境不支持离线缓存（需 HTTPS 或 localhost）", "warning"); return; }
                 if(!g_onsyuri_index || !g_onsyuri_index.files) { show_toast("游戏资源清单尚未加载", "warning"); return; }
                 // critical files first: page, engine, scripts, ui art, then bulk data;
@@ -1128,16 +1195,20 @@
                     .concat(pull((p)=>p.indexOf("music/") == 0))
                     .concat(rest.map(urlOf));
                 g_offline_running = true;
-                show_toast("离线缓存 0/" + list.length + " …", "info", 3600000);
+                g_offline_cancel = false;
+                show_toast("离线缓存 0/" + list.length + " …（再点一次取消）", "info", 3600000);
                 var toast = document.getElementById("onsyuri_toast");
-                var done = 0, failed = 0, next = 0;
-                caches.open(ONS_SW_CACHE).then((cache)=>{
+                var done = 0, failed = 0, next = 0, failed_list = [];
+                Promise.all([caches.open(ONS_SHELL_CACHE), caches.open(ONS_ASSETS_CACHE)])
+                .then(([shell, assets])=>{
                     var worker = async () => {
-                        while(next < list.length) {
+                        while(next < list.length && !g_offline_cancel) {
                             var p = list[next++];
+                            var cache = (p == location.pathname ||
+                                ONS_CORE_FILES.indexOf(p) >= 0) ? shell : assets;
                             try {
-                                // 已缓存的文件直接跳过（缓存按版本号隔离，重复执行近乎瞬时）
-                                var hit = await cache.match(p);
+                                // 已缓存（含旧版单缓存）直接跳过
+                                var hit = await caches.match(p);
                                 if (hit) {
                                     done++;
                                     if(done % 20 == 0 || done == list.length)
@@ -1151,9 +1222,9 @@
                                     headers: {"X-Ons-Precache": "1"}
                                 });
                                 if(resp.status == 200) await cache.put(p, resp);
-                                else failed++;
+                                else { failed++; failed_list.push(p); }
                             }
-                            catch(e) { failed++; }
+                            catch(e) { failed++; failed_list.push(p); }
                             done++;
                             if(done % 20 == 0 || done == list.length)
                                 toast.textContent = "离线缓存 " + done + "/" + list.length +
@@ -1165,6 +1236,14 @@
                     return Promise.all(workers);
                 }).then(()=>{
                     g_offline_running = false;
+                    try {
+                        localStorage.setItem("onsyuri_offline_failed",
+                            JSON.stringify(failed_list.slice(0, 500)));
+                    } catch(e) {}
+                    if(g_offline_cancel) {
+                        show_toast("离线缓存已取消（已缓存 " + done + "/" + list.length + "）", "warning");
+                        return;
+                    }
                     if(failed && done == failed) { show_toast("离线缓存失败，请检查网络", "error"); return; }
                     try { localStorage.setItem("onsyuri_offline_done", String(Date.now())); } catch(e) {}
                     show_toast(failed ? "离线缓存完成（" + failed + " 个文件失败）" : "离线缓存完成，可离线游玩",
@@ -1961,6 +2040,7 @@
                     '<div class="ons-dlg-sec">存档</div>' +
                     item("ons_dlg_sync", "云同步存档") +
                     '<div class="ons-dlg-sec">离线</div>' +
+                    '<div class="ons-dlg-row"><div class="ons-dlg-desc" id="ons_dlg_cache_status">离线状态查询中…</div></div>' +
                     item("ons_dlg_cache_all", "缓存全部资源") +
                     item("ons_dlg_cache_clear", "清除离线缓存") +
                     item("ons_dlg_engine_clear", "清除引擎文件并刷新") +
@@ -1993,7 +2073,8 @@
                 return card("关于",
                     '<div class="ons-dlg-sec">版本</div>' +
                     '<div class="ons-dlg-row"><div class="ons-dlg-label"><span>OnscripterShiki</span><span id="ons_dlg_ver">' +
-                        esc(ONS_VERSION) + '</span></div>' +
+                        esc(ONS_VERSION + " (页面 " + ONS_BUILD + ")") + '</span></div>' +
+                    '<div class="ons-dlg-row"><div class="ons-dlg-label"><span>Service Worker</span><span id="ons_dlg_swver">查询中…</span></div></div>' +
                         '<div class="ons-dlg-desc">网页版 ONScripter 引擎，存档保存在浏览器 IndexedDB 中。</div></div>' +
                     '<div class="ons-dlg-sec">快捷键</div>' +
                     '<div class="ons-dlg-row"><div class="ons-dlg-desc">' +
@@ -2102,6 +2183,12 @@
                               g_view === "about" ? card_about() : card_main();
                 d.classList.add("open");
                 bind();
+                if (g_view === "about") offline_sw_build((b)=>{
+                    var e = el("ons_dlg_swver"); if (e) e.textContent = b;
+                });
+                if (g_view === "main") offline_status_text().then((t)=>{
+                    var e = el("ons_dlg_cache_status"); if (e) e.textContent = t;
+                });
             }
             function close_side_settings() {
                 var d = el(DLG);
