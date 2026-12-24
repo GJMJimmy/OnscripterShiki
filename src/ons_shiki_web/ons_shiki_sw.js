@@ -6,7 +6,7 @@
 // Only HTTPS or localhost pages get a service worker.
 var ONS_PARAMS = new URL(self.location.href).searchParams;
 var ONS_VERSION = ONS_PARAMS.get("v") || "dev";
-var ONS_BUILD = "20261224.29"; // 与页面 ONS_BUILD 同步，只用于确认 SW 是否最新
+var ONS_BUILD = "20261224.30"; // 与页面 ONS_BUILD 同步，只用于确认 SW 是否最新
 var ONS_SHELL_CACHE = "ons_shiki_shell_" + ONS_BUILD;
 var ONS_ASSETS_CACHE = "ons_shiki_assets";
 var ONS_LEGACY_CACHE = "ons_shiki_" + ONS_VERSION;

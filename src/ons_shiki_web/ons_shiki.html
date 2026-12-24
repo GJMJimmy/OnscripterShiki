@@ -1095,7 +1095,7 @@
             // ---- offline cache with a service worker ----
             // 版本号只有一个来源：<meta name="ons_version">，CI 发版时只改这一处
             const ONS_VERSION = ((document.querySelector('meta[name="ons_version"]') || {}).content || "dev").trim();
-            const ONS_BUILD = "20261224.29"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
+            const ONS_BUILD = "20261224.30"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
             var ONS_SW_URL = "ons_shiki_sw.js";
             // 缓存拆两份：shell（页面/引擎，随构建号换）+ assets（素材，与版本无关）；
             // 旧版单缓存只读兼容，已缓存素材不用重下
@@ -1182,13 +1182,19 @@
                 if(!offline_supported()) return "当前环境不支持离线缓存";
                 try {
                     var names = (await caches.keys()).filter((k)=>k.indexOf("ons_shiki_") == 0);
+                    // 素材是否完整以缓存完成记录为准：清完全部数据后 SW 会重建空缓存，
+                    // 只看缓存存在会误报已缓存
+                    var complete = false;
+                    try {
+                        var sv = JSON.parse(localStorage.getItem("onsyuri_offline_progress") || "null");
+                        complete = !!(sv && sv.total && sv.done >= sv.total && !sv.failed);
+                    } catch(e) {}
                     var counts = [];
                     for (var i = 0; i < names.length; i++) {
-                        var label = names[i].indexOf("ons_shiki_shell_") == 0 ? "引擎" :
-                                    names[i] == ONS_ASSETS_CACHE ? "素材" : "旧版缓存";
-                        // 只报存在不报条数：大缓存枚举会撑爆 WebView，
-                        // shell 里页面入口有 / 和 /index.html 两种写法，条数会飘
-                        counts.push(label + "已缓存");
+                        if (names[i].indexOf("ons_shiki_shell_") == 0) counts.push("引擎已缓存");
+                        else if (names[i] == ONS_ASSETS_CACHE)
+                            counts.push(complete ? "素材已缓存" : "素材未完整缓存");
+                        else counts.push("旧版缓存已缓存");
                     }
                     var est = "";
                     try {
@@ -1381,6 +1387,8 @@
                     if (btn) btn.firstChild.textContent =
                         (!g_offline_cancel && done >= list.length && !failed)
                         ? "检验资源完整性" : "缓存全部资源";
+                    var st = document.getElementById("ons_dlg_cache_status");
+                    if (st) offline_status_text().then(function(t){ st.textContent = t; });
                     try {
                         localStorage.setItem("onsyuri_offline_failed",
                             JSON.stringify(failed_list.slice(0, 500)));
