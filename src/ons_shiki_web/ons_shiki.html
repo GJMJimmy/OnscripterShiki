@@ -1095,7 +1095,7 @@
             // ---- offline cache with a service worker ----
             // 版本号只有一个来源：<meta name="ons_version">，CI 发版时只改这一处
             const ONS_VERSION = ((document.querySelector('meta[name="ons_version"]') || {}).content || "dev").trim();
-            const ONS_BUILD = "20261224.28"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
+            const ONS_BUILD = "20261224.29"; // 构建小版本号，只用于确认页面是否最新，不影响缓存名
             var ONS_SW_URL = "ons_shiki_sw.js";
             // 缓存拆两份：shell（页面/引擎，随构建号换）+ assets（素材，与版本无关）；
             // 旧版单缓存只读兼容，已缓存素材不用重下
@@ -1194,7 +1194,10 @@
                     try {
                         if (navigator.storage && navigator.storage.estimate) {
                             var e = await navigator.storage.estimate();
-                            if (e && e.usage) est = "，共约 " + (e.usage / 1048576).toFixed(0) + " MB";
+                            // 只报缓存占用：存档很小，且 estimate 总量会混入同源/同壳其它游戏的数据，易误判
+                            var cu = (e && e.usageDetails && e.usageDetails.caches != null)
+                                ? e.usageDetails.caches : (e && e.usage);
+                            if (cu) est = "，缓存共约 " + (cu / 1048576).toFixed(0) + " MB";
                         }
                     } catch(e) {}
                     var failed = [];
